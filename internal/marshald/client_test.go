@@ -22,6 +22,10 @@ import (
 
 // No TRUSTED_PUBLIC_URL + empty listenAddr => must NOT POST to /agents.
 func TestRegisterSkipsWithoutEndpoint(t *testing.T) {
+	t.Setenv("TRUSTED_TLS_CERT", "")
+	t.Setenv("TRUSTED_TLS_KEY", "")
+	t.Setenv("TRUSTED_TLS_CA", "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
 	posts := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/agents" && r.Method == http.MethodPost {
@@ -41,6 +45,10 @@ func TestRegisterSkipsWithoutEndpoint(t *testing.T) {
 
 // TRUSTED_PUBLIC_URL set => must POST the real endpoint.
 func TestRegisterWithEnvEndpoint(t *testing.T) {
+	t.Setenv("TRUSTED_TLS_CERT", "")
+	t.Setenv("TRUSTED_TLS_KEY", "")
+	t.Setenv("TRUSTED_TLS_CA", "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
 	var gotEndpoint string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/agents" && r.Method == http.MethodPost {
@@ -61,6 +69,10 @@ func TestRegisterWithEnvEndpoint(t *testing.T) {
 
 // No env, but listenAddr provided => localhost fallback still works.
 func TestRegisterWithListenAddrFallback(t *testing.T) {
+	t.Setenv("TRUSTED_TLS_CERT", "")
+	t.Setenv("TRUSTED_TLS_KEY", "")
+	t.Setenv("TRUSTED_TLS_CA", "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
 	var gotEndpoint string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/agents" && r.Method == http.MethodPost {
@@ -381,11 +393,12 @@ func TestMTLSRejectsRogueCA(t *testing.T) {
 		t.Fatalf("expected server handler not to be invoked on rejected mTLS handshake, got %d hits", hits.Load())
 	}
 
+	// Use goodCA.Pool() for client auth so ONLY client-side server cert verification fails.
 	rogueSrvCert, rogueSrvKey, err := rogueCA.Issue("marshald", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
 	if err != nil {
 		t.Fatalf("issue rogue server cert: %v", err)
 	}
-	rogueSrvTLS, err := mtls.ServerConfig(rogueSrvCert, rogueSrvKey, rogueCA.Pool())
+	rogueSrvTLS, err := mtls.ServerConfig(rogueSrvCert, rogueSrvKey, goodCA.Pool())
 	if err != nil {
 		t.Fatalf("mtls.ServerConfig rogue: %v", err)
 	}
@@ -416,5 +429,143 @@ func TestMTLSRejectsRogueCA(t *testing.T) {
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("expected 0 handler hits for rogue server CA, got %d", hits.Load())
+	}
+}
+
+func TestFailClosedExplicitTLSConfig(t *testing.T) {
+	t.Setenv("TRUSTED_TLS_CERT", "/nonexistent/cert.pem")
+	t.Setenv("TRUSTED_TLS_KEY", "/nonexistent/key.pem")
+	t.Setenv("TRUSTED_TLS_CA", "/nonexistent/ca.pem")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, t.TempDir(), ":9445")
+	c.setAgentID("agent-1")
+	if err := c.Heartbeat(context.Background()); err == nil {
+		t.Fatal("expected unusable explicit TLS config to fail closed")
+	}
+	if err := c.ReloadCert(); err == nil {
+		t.Fatal("expected ReloadCert to return TLS config error")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 server hits when TLS config failed closed, got %d", hits.Load())
+	}
+}
+
+func TestRefusesBearerOverCleartextHTTPAndDowngradeRedirect(t *testing.T) {
+	t.Setenv("TRUSTED_TLS_CERT", "")
+	t.Setenv("TRUSTED_TLS_KEY", "")
+	t.Setenv("TRUSTED_TLS_CA", "")
+	t.Setenv("MARSHALD_API_TOKEN", "secret-token")
+
+	var hits atomic.Int32
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plainSrv.Close()
+
+	c := NewClient(plainSrv.URL, t.TempDir(), ":9445")
+	c.setAgentID("agent-1")
+	if err := c.Heartbeat(context.Background()); err == nil {
+		t.Fatal("expected bearer token over plain HTTP to be rejected")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 hits on plain HTTP server, got %d", hits.Load())
+	}
+
+	cr := checkRedirect("secret-token")
+	origReq, _ := http.NewRequest(http.MethodGet, "https://marshald.example/agents", nil)
+	nextReq, _ := http.NewRequest(http.MethodGet, "http://marshald.example/agents", nil)
+	if err := cr(nextReq, []*http.Request{origReq}); err == nil {
+		t.Fatal("expected HTTPS-to-HTTP redirect to be rejected")
+	}
+}
+
+func TestRunWorkerRetriesFailedTerminalReportWithoutRerunningHandler(t *testing.T) {
+	t.Setenv("TRUSTED_TLS_CERT", "")
+	t.Setenv("TRUSTED_TLS_KEY", "")
+	t.Setenv("TRUSTED_TLS_CA", "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
+	var (
+		mu              sync.Mutex
+		pendingTasks    = []Task{{TaskID: "task-retry-1", Title: "audit", Status: "submitted"}}
+		completeCalls   int
+		completedOutput string
+		handlerCalls    atomic.Int32
+	)
+	doneCh := make(chan struct{}, 1)
+	retrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/agents/agent-1/heartbeat":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/tasks":
+			mu.Lock()
+			tasks := append([]Task(nil), pendingTasks...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"tasks": tasks})
+		case r.Method == http.MethodPost && r.URL.Path == "/tasks/task-retry-1/accept":
+			mu.Lock()
+			pendingTasks = nil
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/tasks/task-retry-1/complete":
+			var body struct {
+				OutputData string `json:"output_data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			completeCalls++
+			call := completeCalls
+			if call >= 2 {
+				completedOutput = body.OutputData
+			}
+			mu.Unlock()
+			if call == 1 {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer retrySrv.Close()
+
+	cRetry := NewClient(retrySrv.URL, t.TempDir(), ":9445")
+	cRetry.setAgentID("agent-1")
+	wCtx, wCancel := context.WithCancel(context.Background())
+	wDone := make(chan error, 1)
+	go func() {
+		wDone <- cRetry.RunWorker(wCtx, 15*time.Millisecond, func(_ context.Context, task Task) (string, error) {
+			handlerCalls.Add(1)
+			return "audited-after-retry", nil
+		})
+	}()
+	select {
+	case <-doneCh:
+		wCancel()
+	case <-time.After(3 * time.Second):
+		wCancel()
+		t.Fatal("timed out waiting for retried CompleteTask")
+	}
+	<-wDone
+
+	if handlerCalls.Load() != 1 {
+		t.Fatalf("expected handler called once, got %d", handlerCalls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if completeCalls < 2 || completedOutput != "audited-after-retry" {
+		t.Fatalf("expected retried complete with preserved output, calls=%d out=%q", completeCalls, completedOutput)
 	}
 }
