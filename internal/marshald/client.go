@@ -56,17 +56,17 @@ type certWatcher struct {
 	keySize  int64
 }
 
-func newCertWatcher(reloader *mtls.CertReloader, certPath, keyPath string) *certWatcher {
+func newCertWatcher(reloader *mtls.CertReloader, certPath, keyPath string, certInfo, keyInfo os.FileInfo) *certWatcher {
 	w := &certWatcher{
 		reloader: reloader,
 		certPath: certPath,
 		keyPath:  keyPath,
 	}
-	if cs, err := os.Stat(certPath); err == nil {
-		w.certMod, w.certSize = cs.ModTime(), cs.Size()
+	if certInfo != nil {
+		w.certMod, w.certSize = certInfo.ModTime(), certInfo.Size()
 	}
-	if ks, err := os.Stat(keyPath); err == nil {
-		w.keyMod, w.keySize = ks.ModTime(), ks.Size()
+	if keyInfo != nil {
+		w.keyMod, w.keySize = keyInfo.ModTime(), keyInfo.Size()
 	}
 	return w
 }
@@ -154,6 +154,8 @@ func buildClientTLS(dataDir string) (*tls.Config, *certWatcher, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshald: invalid mTLS CA bundle %s: %w", caPath, err)
 	}
+	certInfo, _ := os.Stat(certPath)
+	keyInfo, _ := os.Stat(keyPath)
 	reloader, err := mtls.NewCertReloader(certPath, keyPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshald: load mTLS client certificate (%s, %s): %w", certPath, keyPath, err)
@@ -162,7 +164,7 @@ func buildClientTLS(dataDir string) (*tls.Config, *certWatcher, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshald: build mTLS client config: %w", err)
 	}
-	watcher := newCertWatcher(reloader, certPath, keyPath)
+	watcher := newCertWatcher(reloader, certPath, keyPath, certInfo, keyInfo)
 	origGetClientCert := tlsCfg.GetClientCertificate
 	tlsCfg.GetClientCertificate = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 		if _, err := watcher.maybeReload(); err != nil {
@@ -557,6 +559,8 @@ func (c *Client) transitionTask(ctx context.Context, taskID, action, outputData 
 	return nil
 }
 
+const maxPendingReports = 64
+
 type pendingReport struct {
 	taskID    string
 	isFail    bool
@@ -621,6 +625,7 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 				remaining = append(remaining, r)
 			}
 		}
+		clear(pending[len(remaining):])
 		pending = remaining
 	}
 
@@ -635,6 +640,10 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 		if err := c.Heartbeat(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("marshald worker heartbeat failed", "err", err)
 		}
+		if len(pending) >= maxPendingReports {
+			slog.Warn("marshald worker pending report backlog full; pausing task polling", "pending", len(pending), "limit", maxPendingReports)
+			return
+		}
 		tasks, err := c.PollPendingTasks(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -644,6 +653,10 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 		}
 		for _, task := range tasks {
 			if ctx.Err() != nil {
+				return
+			}
+			if len(pending) >= maxPendingReports {
+				slog.Warn("marshald worker pending report backlog full; pausing task acceptance", "pending", len(pending), "limit", maxPendingReports)
 				return
 			}
 			if err := c.AcceptTask(ctx, task.TaskID); err != nil {
