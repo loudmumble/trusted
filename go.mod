@@ -10,6 +10,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jcmturner/gofork v1.7.6
 	github.com/jcmturner/gokrb5/v8 v8.4.4
+	github.com/loudmumble/mtls-core v0.3.0
 	github.com/spf13/cobra v1.10.2
 	software.sslmate.com/src/go-pkcs12 v0.7.0
 )
