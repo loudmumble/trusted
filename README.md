@@ -394,3 +394,9 @@ All pure Go, `CGO_ENABLED=0` compatible:
 | `github.com/google/uuid` | UUID generation |
 
 NTLM authentication uses a built-in NTLMv2 implementation with inline MD4 — no external crypto dependencies.
+
+---
+
+### Commercial Licensing, Audits & Advisory
+Maintained by **loudmumble LLC** ([loudmumble.com](https://loudmumble.com)).  
+Available for agentic AI & MCP security audits, sovereign local-first AI isolation pilots, custom security tooling, and commercial licensing inquiries: **dev@loudmumble.com**.
